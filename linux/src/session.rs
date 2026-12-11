@@ -12,7 +12,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::audio::{AudioFactory, CaptureChild};
-use crate::config::{CHUNK_BYTES, Config};
+use crate::config::Config;
 use crate::ipc::{Response, State};
 use crate::log;
 use crate::output::{Delivery, TextOutput, deliver};
@@ -209,7 +209,7 @@ impl Actor {
 
     fn begin(&mut self) -> Result<Session, String> {
         if self.deps.config.api_key.is_none() {
-            return Err("OPENAI_API_KEY is not set".to_string());
+            return Err(format!("{} is not set", self.deps.config.api_key_env_var()));
         }
         self.next_session += 1;
         let id = format!("s{}", self.next_session);
@@ -371,10 +371,10 @@ impl Actor {
                         session.id, session.captured_bytes
                     ));
                 }
-                if captured_pcm_bytes < CHUNK_BYTES {
-                    // OpenAI rejects `input_audio_buffer.commit` below 100 ms
-                    // (4,800 PCM16 bytes at 24 kHz mono). Matching the macOS
-                    // agent, discard brief taps quietly instead of notifying.
+                if captured_pcm_bytes < self.deps.config.chunk_bytes() {
+                    // Providers reject commits below 100 ms (4,800 PCM16 bytes at
+                    // 24 kHz or 3,200 bytes at 16 kHz). Matching the macOS agent,
+                    // discard brief taps quietly instead of notifying.
                     log::info(&format!(
                         "{id}: recording shorter than 100 ms ({captured_pcm_bytes} bytes); discarding without committing"
                     ));
@@ -446,6 +446,7 @@ impl Actor {
         let mut overflow = false;
         let mut first_audio = false;
         let mut sample_level = None;
+        let chunk_bytes = self.deps.config.chunk_bytes();
         if let Some(session) = self.session.as_mut() {
             session.captured_bytes += bytes.len();
             if !session.first_audio_logged {
@@ -457,8 +458,8 @@ impl Actor {
                 sample_level = Some((session.levels_logged, pcm16_level(&bytes)));
             }
             session.frame.extend_from_slice(&bytes);
-            while session.frame.len() >= CHUNK_BYTES {
-                let chunk: Vec<u8> = session.frame.drain(..CHUNK_BYTES).collect();
+            while session.frame.len() >= chunk_bytes {
+                let chunk: Vec<u8> = session.frame.drain(..chunk_bytes).collect();
                 session.pending.push_back(chunk);
             }
             overflow = session.unsent_bytes() > self.deps.config.max_unsent_bytes();

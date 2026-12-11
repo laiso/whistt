@@ -736,3 +736,47 @@ async fn a_server_error_wins_over_a_concurrent_write_failure() {
         .wait_for_notification("gpt-live-transcribe is not available")
         .await;
 }
+
+#[tokio::test]
+async fn a_missing_gemini_api_key_prevents_starting() {
+    let mut config = test_config();
+    config.model = "gemini-transcribe-live-1".to_string();
+    config.api_key = None;
+    let harness = harness(config);
+
+    let response = harness.controller.send(Command::Start).await;
+    assert!(!response.ok);
+    assert!(
+        response
+            .error
+            .unwrap_or_default()
+            .contains("GEMINI_API_KEY")
+    );
+    assert_eq!(harness.transport.count(), 0);
+    assert_eq!(harness.audio.count(), 0);
+}
+
+#[tokio::test]
+async fn gemini_uses_sixteen_kilohertz_hundred_millisecond_chunks() {
+    let mut config = test_config();
+    config.model = "gemini-transcribe-live-1".to_string();
+    config.setup_timeout = Duration::from_secs(5);
+    config.finalization_timeout = Duration::from_secs(5);
+    let harness = harness(config);
+    // 3,200 bytes = 100 ms at 16 kHz mono s16 (below OpenAI's 4,800-byte floor,
+    // valid for Gemini's 16 kHz floor).
+    harness.audio.script_initial(vec![vec![1u8; 3_200]]);
+
+    harness.controller.send(Command::Start).await;
+    let provider = harness.transport.session(0);
+    provider.push(TranscriptEvent::Ready);
+    provider.wait_for_audio(1).await;
+    harness.controller.send(Command::Stop).await;
+    provider.wait_for_commit().await;
+    provider.push(TranscriptEvent::Final("テスト".to_string()));
+
+    harness.output.wait_for_inserts(1).await;
+    wait_for_state(&harness.controller, State::Idle).await;
+    assert_eq!(provider.audio(), vec![vec![1u8; 3_200]]);
+    assert_eq!(harness.output.insert_attempts(), vec!["テスト".to_string()]);
+}

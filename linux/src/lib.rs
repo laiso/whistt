@@ -8,6 +8,7 @@
 pub mod audio;
 pub mod config;
 pub mod daemon;
+pub mod gemini;
 pub mod ipc;
 pub mod log;
 pub mod openai;

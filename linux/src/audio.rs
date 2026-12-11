@@ -10,7 +10,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
-use crate::config::{CHANNELS, SAMPLE_RATE};
+use crate::config::CHANNELS;
 use crate::log;
 
 /// A running capture child plus the PCM bytes it produces.
@@ -45,20 +45,23 @@ pub trait AudioFactory: Send + Sync {
 /// Production factory: `pw-record` on the default or configured device.
 pub struct PwRecordFactory {
     pub device: Option<String>,
+    pub sample_rate: u32,
 }
 
 impl AudioFactory for PwRecordFactory {
     fn create(&self) -> Box<dyn AudioCapture> {
         Box::new(PwRecordCapture {
             device: self.device.clone(),
+            sample_rate: self.sample_rate,
             program: OsString::from("pw-record"),
         })
     }
 }
 
-/// Streams raw PCM from `pw-record --raw --rate 24000 --channels 1 --format s16 -`.
+/// Streams raw PCM from `pw-record --raw --rate <sample_rate> --channels 1 --format s16 -`.
 pub struct PwRecordCapture {
     pub device: Option<String>,
+    pub sample_rate: u32,
     pub program: OsString,
 }
 
@@ -68,7 +71,7 @@ impl AudioCapture for PwRecordCapture {
         command
             .arg("--raw")
             .arg("--rate")
-            .arg(SAMPLE_RATE.to_string())
+            .arg(self.sample_rate.to_string())
             .arg("--channels")
             .arg(CHANNELS.to_string())
             .arg("--format")
@@ -197,10 +200,18 @@ mod tests {
         // Guards the flags verified against `pw-record --help` and a live capture.
         let capture = PwRecordCapture {
             device: None,
+            sample_rate: crate::config::SAMPLE_RATE,
             program: OsString::from("pw-record"),
         };
         assert_eq!(capture.device, None);
-        assert_eq!(SAMPLE_RATE, 24_000);
+        assert_eq!(capture.sample_rate, 24_000);
         assert_eq!(CHANNELS, 1);
+
+        let gemini_capture = PwRecordCapture {
+            device: None,
+            sample_rate: crate::config::GEMINI_SAMPLE_RATE,
+            program: OsString::from("pw-record"),
+        };
+        assert_eq!(gemini_capture.sample_rate, 16_000);
     }
 }
