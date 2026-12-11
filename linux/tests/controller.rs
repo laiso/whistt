@@ -780,3 +780,85 @@ async fn gemini_uses_sixteen_kilohertz_hundred_millisecond_chunks() {
     assert_eq!(provider.audio(), vec![vec![1u8; 3_200]]);
     assert_eq!(harness.output.insert_attempts(), vec!["テスト".to_string()]);
 }
+
+#[tokio::test]
+async fn final_segments_received_while_recording_survive_an_empty_post_commit_final() {
+    let mut config = test_config();
+    config.model = "gemini-transcribe-live-1".to_string();
+    config.setup_timeout = Duration::from_secs(5);
+    config.finalization_timeout = Duration::from_secs(5);
+    let harness = harness(config);
+    harness.audio.script_initial(vec![vec![1u8; 3_200]]);
+
+    harness.controller.send(Command::Start).await;
+    let provider = harness.transport.session(0);
+    provider.push(TranscriptEvent::Ready);
+    provider.wait_for_audio(1).await;
+
+    // A finalized segment arrives before key release, plus a spurious empty final.
+    provider.push(TranscriptEvent::Final("前半の確定文。".to_string()));
+    provider.push(TranscriptEvent::Final(String::new()));
+    settle().await;
+    assert!(
+        harness.output.insert_attempts().is_empty(),
+        "must not insert before push-to-talk is released"
+    );
+    assert_eq!(
+        harness.controller.send(Command::Status).await.state,
+        State::Recording
+    );
+
+    // User releases the key without speaking further; post-commit final is empty.
+    harness.controller.send(Command::Stop).await;
+    provider.wait_for_commit().await;
+    provider.push(TranscriptEvent::Final(String::new()));
+
+    harness.output.wait_for_inserts(1).await;
+    wait_for_state(&harness.controller, State::Idle).await;
+    assert_eq!(
+        harness.output.insert_attempts(),
+        vec!["前半の確定文。".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn final_segments_received_while_recording_concatenate_on_stop_and_discard_on_cancel() {
+    let mut config = test_config();
+    config.model = "gemini-transcribe-live-1".to_string();
+    config.setup_timeout = Duration::from_secs(5);
+    config.finalization_timeout = Duration::from_secs(5);
+    let harness = harness(config);
+    harness.audio.script_initial(vec![vec![1u8; 3_200]]);
+    harness.audio.script_initial(vec![vec![2u8; 3_200]]);
+
+    // Cancelled session discards buffered pre-commit final segments.
+    harness.controller.send(Command::Start).await;
+    let first = harness.transport.session(0);
+    first.push(TranscriptEvent::Ready);
+    first.wait_for_audio(1).await;
+    first.push(TranscriptEvent::Final("キャンセル分".to_string()));
+    settle().await;
+    assert_eq!(
+        harness.controller.send(Command::Cancel).await.state,
+        State::Idle
+    );
+    assert!(harness.output.insert_attempts().is_empty());
+
+    // Completed session concatenates pre-commit and post-commit final segments.
+    harness.controller.send(Command::Start).await;
+    let second = harness.transport.session(1);
+    second.push(TranscriptEvent::Ready);
+    second.wait_for_audio(1).await;
+    second.push(TranscriptEvent::Final("前半。".to_string()));
+    settle().await;
+    harness.controller.send(Command::Stop).await;
+    second.wait_for_commit().await;
+    second.push(TranscriptEvent::Final("後半。".to_string()));
+
+    harness.output.wait_for_inserts(1).await;
+    wait_for_state(&harness.controller, State::Idle).await;
+    assert_eq!(
+        harness.output.insert_attempts(),
+        vec!["前半。後半。".to_string()]
+    );
+}

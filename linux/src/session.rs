@@ -121,6 +121,7 @@ struct Session {
     levels_logged: u32,
     pending: VecDeque<Vec<u8>>,
     frame: Vec<u8>,
+    transcript: String,
     /// Dropping this ends the per-session flush ticker.
     _ticker: oneshot::Sender<()>,
 }
@@ -258,6 +259,7 @@ impl Actor {
             levels_logged: 0,
             pending: VecDeque::new(),
             frame: Vec::new(),
+            transcript: String::new(),
             _ticker: ticker_stop,
         })
     }
@@ -572,10 +574,34 @@ impl Actor {
             log::debug(&format!("{id}: ignoring a stale transcript"));
             return;
         }
-        if self.state != State::Finalizing {
-            log::debug(&format!("{id}: ignoring a transcript outside finalization"));
+        let committed = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.committed);
+        if self.state != State::Finalizing || !committed {
+            if !text.is_empty()
+                && let Some(session) = self.session.as_mut()
+            {
+                log::debug(&format!(
+                    "{id}: buffering finalized transcript segment ({} characters) until commit",
+                    text.chars().count()
+                ));
+                session.transcript.push_str(&text);
+            } else {
+                log::debug(&format!("{id}: ignoring an empty transcript before commit"));
+            }
             return;
         }
+        let text = if let Some(session) = self.session.as_mut() {
+            if session.transcript.is_empty() {
+                text
+            } else {
+                session.transcript.push_str(&text);
+                std::mem::take(&mut session.transcript)
+            }
+        } else {
+            text
+        };
         if text.trim().is_empty() {
             // A session that produced no text has nothing to insert.
             log::info(&format!(
