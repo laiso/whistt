@@ -30,10 +30,14 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const LIVE_API_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 const ACTIVITY_START: &str = r#"{"realtimeInput":{"activityStart":{}}}"#;
 const ACTIVITY_END: &str = r#"{"realtimeInput":{"activityEnd":{}}}"#;
-/// Grace window after a committed turn completes without a post-commit
-/// `inputTranscription`, allowing an unordered transcription message in flight
-/// to arrive before concluding the turn was silent.
+/// Grace window after a committed `turnComplete` arrives to collect any
+/// unordered or multi-chunk `inputTranscription` frames before concluding the
+/// turn.
 const TURN_END_GRACE: Duration = Duration::from_millis(250);
+/// Fallback grace window after `voiceActivity: ACTIVITY_END` when no
+/// `turnComplete` arrives (for example, a silent tail after pre-commit speech),
+/// giving server-side ASR time to finish before concluding the turn.
+const ACTIVITY_END_GRACE: Duration = Duration::from_millis(1_500);
 
 pub struct GeminiTransportFactory {
     pub api_key: String,
@@ -107,6 +111,7 @@ impl TranscriptionTransport for GeminiTransport {
                 turn: TurnState::default(),
                 turn_end_deadline: None,
                 turn_end_grace: TURN_END_GRACE,
+                activity_end_grace: ACTIVITY_END_GRACE,
             }),
         ))
     }
@@ -160,11 +165,15 @@ struct GeminiReader<S = SplitStream<Socket>> {
     turn: TurnState,
     turn_end_deadline: Option<Instant>,
     turn_end_grace: Duration,
+    activity_end_grace: Duration,
 }
 
 impl<S> GeminiReader<S> {
     fn flush_on_clean_close(&mut self) -> Option<TranscriptEvent> {
-        if self.turn.received_post_commit_transcription || self.turn.post_commit_turn_ended {
+        if self.turn.received_post_commit_transcription
+            || self.turn.post_commit_turn_ended
+            || self.turn.post_commit_activity_ended
+        {
             self.turn_end_deadline = None;
             return self.turn.on_grace_expired();
         }
@@ -177,18 +186,33 @@ impl<S> GeminiReader<S> {
         match self.turn.on_message(text, committed) {
             TurnAction::None => None,
             TurnAction::ArmGrace => {
-                let grace = self.turn_end_grace;
+                let target = Instant::now() + self.turn_end_grace;
+                self.turn_end_deadline = Some(match self.turn_end_deadline {
+                    Some(existing) => existing.min(target),
+                    None => target,
+                });
+                None
+            }
+            TurnAction::ArmActivityEndGrace => {
+                let grace = self.activity_end_grace;
                 self.turn_end_deadline
                     .get_or_insert_with(|| Instant::now() + grace);
                 None
             }
             TurnAction::RefreshGrace => {
-                self.turn_end_deadline = Some(Instant::now() + self.turn_end_grace);
+                if self.turn_end_deadline.is_some() {
+                    self.turn_end_deadline = Some(Instant::now() + self.turn_end_grace);
+                }
                 None
             }
             TurnAction::Interim(interim) => {
                 if self.turn_end_deadline.is_some() {
-                    self.turn_end_deadline = Some(Instant::now() + self.turn_end_grace);
+                    let grace = if self.turn.post_commit_turn_ended {
+                        self.turn_end_grace
+                    } else {
+                        self.activity_end_grace
+                    };
+                    self.turn_end_deadline = Some(Instant::now() + grace);
                 }
                 Some(TranscriptEvent::Interim(interim))
             }
@@ -306,6 +330,7 @@ struct TurnState {
     buffered_transcript: String,
     received_post_commit_transcription: bool,
     post_commit_turn_ended: bool,
+    post_commit_activity_ended: bool,
     emitted_final: bool,
 }
 
@@ -313,6 +338,7 @@ struct TurnState {
 enum TurnAction {
     None,
     ArmGrace,
+    ArmActivityEndGrace,
     RefreshGrace,
     Interim(String),
     Emit(TranscriptEvent),
@@ -343,8 +369,9 @@ impl TurnState {
 
         // `generationComplete` only marks the end of model response generation and
         // races with the independent `inputTranscription` stream; never treat it
-        // as turn completion. Only `turnComplete` or the server's `ACTIVITY_END`
-        // acknowledgement after we sent `activityEnd` marks the end of the turn.
+        // as turn completion. `turnComplete` marks turn completion, whereas
+        // `voiceActivity: ACTIVITY_END` is only a fallback boundary signal and
+        // must not immediately finalize the turn before ASR finishes.
         let turn_complete = content
             .and_then(|c| c.get("turnComplete"))
             .and_then(|flag| flag.as_bool())
@@ -354,8 +381,12 @@ impl TurnState {
             .and_then(|va| va.get("type"))
             .and_then(|kind| kind.as_str())
             == Some("ACTIVITY_END");
-        if (turn_complete || activity_ended) && committed {
+        let turn_already_ended = self.post_commit_turn_ended;
+        if turn_complete && committed {
             self.post_commit_turn_ended = true;
+        }
+        if activity_ended && committed {
+            self.post_commit_activity_ended = true;
         }
 
         if let Some(raw_text) = content
@@ -369,23 +400,35 @@ impl TurnState {
                     return TurnAction::None;
                 }
                 self.received_post_commit_transcription = true;
-                if self.post_commit_turn_ended {
-                    self.emitted_final = true;
-                    return TurnAction::Emit(TranscriptEvent::Final(std::mem::take(
-                        &mut self.buffered_transcript,
-                    )));
+                if turn_already_ended {
+                    return TurnAction::RefreshGrace;
                 }
-                return TurnAction::RefreshGrace;
+                if self.post_commit_turn_ended {
+                    return TurnAction::ArmGrace;
+                }
+                if activity_ended {
+                    return TurnAction::ArmActivityEndGrace;
+                }
+                return TurnAction::None;
             }
             if committed {
-                if self.received_post_commit_transcription && self.post_commit_turn_ended {
-                    self.emitted_final = true;
-                    return TurnAction::Emit(TranscriptEvent::Final(std::mem::take(
-                        &mut self.buffered_transcript,
-                    )));
+                if turn_already_ended {
+                    return TurnAction::RefreshGrace;
                 }
-                return TurnAction::RefreshGrace;
+                if self.post_commit_turn_ended {
+                    if self.received_post_commit_transcription {
+                        self.emitted_final = true;
+                        return TurnAction::Emit(TranscriptEvent::Final(std::mem::take(
+                            &mut self.buffered_transcript,
+                        )));
+                    }
+                    return TurnAction::ArmGrace;
+                }
+                if activity_ended {
+                    return TurnAction::ArmActivityEndGrace;
+                }
             }
+            return TurnAction::None;
         }
 
         if let Some(text) = content
@@ -397,7 +440,7 @@ impl TurnState {
             return TurnAction::Interim(text.to_string());
         }
 
-        if (turn_complete || activity_ended) && committed {
+        if turn_complete && committed {
             if self.received_post_commit_transcription {
                 self.emitted_final = true;
                 return TurnAction::Emit(TranscriptEvent::Final(std::mem::take(
@@ -405,6 +448,10 @@ impl TurnState {
                 )));
             }
             return TurnAction::ArmGrace;
+        }
+
+        if activity_ended && committed && !self.post_commit_turn_ended {
+            return TurnAction::ArmActivityEndGrace;
         }
 
         TurnAction::None
@@ -512,7 +559,7 @@ mod tests {
                 r#"{"serverContent":{"inputTranscription":{"text":"確定"}}}"#,
                 true
             ),
-            TurnAction::RefreshGrace
+            TurnAction::None
         );
         assert_eq!(
             turn.on_message(r#"{"serverContent":{"generationComplete":true}}"#, true),
@@ -551,13 +598,26 @@ mod tests {
         );
         assert!(!turn.emitted_final);
 
-        // The unordered `inputTranscription` arrives next and delivers the text.
+        // Unordered `inputTranscription` chunks buffer and refresh the grace window
+        // so multiple trailing segments are collected into a single Final event.
         assert_eq!(
             turn.on_message(
-                r#"{"serverContent":{"inputTranscription":{"text":"確定テキスト"}}}"#,
+                r#"{"serverContent":{"inputTranscription":{"text":"確定"}}}"#,
                 true
             ),
-            TurnAction::Emit(TranscriptEvent::Final("確定テキスト".to_string()))
+            TurnAction::RefreshGrace
+        );
+        assert_eq!(
+            turn.on_message(
+                r#"{"serverContent":{"inputTranscription":{"text":"テキスト"}}}"#,
+                true
+            ),
+            TurnAction::RefreshGrace
+        );
+        assert!(!turn.emitted_final);
+        assert_eq!(
+            turn.on_grace_expired(),
+            Some(TranscriptEvent::Final("確定テキスト".to_string()))
         );
         assert!(turn.emitted_final);
     }
@@ -589,7 +649,7 @@ mod tests {
                 r#"{"serverContent":{},"voiceActivity":{"type":"ACTIVITY_END"}}"#,
                 true
             ),
-            TurnAction::ArmGrace
+            TurnAction::ArmActivityEndGrace
         );
         assert_eq!(
             silent_tail.on_grace_expired(),
@@ -611,7 +671,7 @@ mod tests {
                 r#"{"serverContent":{"inputTranscription":{"text":"後半。"}}}"#,
                 true
             ),
-            TurnAction::RefreshGrace
+            TurnAction::None
         );
         assert_eq!(
             multi_segment.on_message(r#"{"serverContent":{"turnComplete":true}}"#, true),
@@ -630,6 +690,7 @@ mod tests {
             turn: TurnState::default(),
             turn_end_deadline: None,
             turn_end_grace: Duration::from_millis(30),
+            activity_end_grace: Duration::from_millis(80),
         };
 
         // 1. `generationComplete` and `turnComplete` arrive as binary frames before
@@ -672,6 +733,7 @@ mod tests {
             turn: TurnState::default(),
             turn_end_deadline: None,
             turn_end_grace: Duration::from_millis(20),
+            activity_end_grace: Duration::from_millis(80),
         };
         silent_tx
             .send(Ok(Message::Text(
@@ -686,6 +748,139 @@ mod tests {
         assert_eq!(
             silent_reader.next_event().await,
             Some(TranscriptEvent::Final(String::new()))
+        );
+    }
+
+    #[tokio::test]
+    async fn post_commit_transcription_before_turn_complete_never_arms_grace() {
+        let mut turn = TurnState::default();
+        assert_eq!(
+            turn.on_message(r#"{"serverContent":{"inputTranscription":{"text":""}}}"#, true),
+            TurnAction::None
+        );
+        assert_eq!(
+            turn.on_message(
+                r#"{"serverContent":{"inputTranscription":{"text":"前半。"}}}"#,
+                true
+            ),
+            TurnAction::None
+        );
+
+        let mut same_frame = TurnState::default();
+        assert_eq!(
+            same_frame.on_message(
+                r#"{"serverContent":{"inputTranscription":{"text":""},"turnComplete":true}}"#,
+                true
+            ),
+            TurnAction::ArmGrace
+        );
+
+        let (msg_tx, mut msg_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_committed_tx, committed_rx) = watch::channel(true);
+        let stream = futures_util::stream::poll_fn(move |cx| msg_rx.poll_recv(cx));
+        let mut reader = GeminiReader {
+            stream,
+            committed: committed_rx,
+            turn: TurnState::default(),
+            turn_end_deadline: None,
+            turn_end_grace: Duration::from_millis(20),
+            activity_end_grace: Duration::from_millis(100),
+        };
+
+        let tx = msg_tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(Ok(Message::Text(
+                r#"{"serverContent":{"inputTranscription":{"text":""}}}"#.into(),
+            )));
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            let _ = tx.send(Ok(Message::Text(
+                r#"{"serverContent":{"inputTranscription":{"text":"前半。"}}}"#.into(),
+            )));
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            let _ = tx.send(Ok(Message::Text(
+                r#"{"serverContent":{"inputTranscription":{"text":"後半。"}}}"#.into(),
+            )));
+            let _ = tx.send(Ok(Message::Text(
+                r#"{"serverContent":{"turnComplete":true}}"#.into(),
+            )));
+        });
+
+        assert_eq!(
+            reader.next_event().await,
+            Some(TranscriptEvent::Final("前半。後半。".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn post_commit_turn_end_collects_multiple_trailing_chunks_and_activity_end_never_emits_early()
+    {
+        // Subcase 1: multiple trailing chunks arrive after `turnComplete`.
+        let (msg_tx, mut msg_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_committed_tx, committed_rx) = watch::channel(true);
+        let stream = futures_util::stream::poll_fn(move |cx| msg_rx.poll_recv(cx));
+        let mut reader = GeminiReader {
+            stream,
+            committed: committed_rx,
+            turn: TurnState::default(),
+            turn_end_deadline: None,
+            turn_end_grace: Duration::from_millis(30),
+            activity_end_grace: Duration::from_millis(120),
+        };
+
+        let tx = msg_tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(Ok(Message::Text(
+                r#"{"serverContent":{"turnComplete":true}}"#.into(),
+            )));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = tx.send(Ok(Message::Text(
+                r#"{"serverContent":{"inputTranscription":{"text":"第一"}}}"#.into(),
+            )));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = tx.send(Ok(Message::Text(
+                r#"{"serverContent":{"inputTranscription":{"text":"第二"}}}"#.into(),
+            )));
+        });
+
+        assert_eq!(
+            reader.next_event().await,
+            Some(TranscriptEvent::Final("第一第二".to_string()))
+        );
+
+        // Subcase 2: `voiceActivity: ACTIVITY_END` after in-flight transcription
+        // uses `activity_end_grace` and does not emit early or cut off at `turn_end_grace`.
+        let (act_tx, mut act_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_c_tx, c_rx) = watch::channel(true);
+        let act_stream = futures_util::stream::poll_fn(move |cx| act_rx.poll_recv(cx));
+        let mut act_reader = GeminiReader {
+            stream: act_stream,
+            committed: c_rx,
+            turn: TurnState::default(),
+            turn_end_deadline: None,
+            turn_end_grace: Duration::from_millis(20),
+            activity_end_grace: Duration::from_millis(120),
+        };
+
+        let tx = act_tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(Ok(Message::Text(
+                r#"{"serverContent":{"inputTranscription":{"text":"前半。"}}}"#.into(),
+            )));
+            let _ = tx.send(Ok(Message::Text(
+                r#"{"serverContent":{},"voiceActivity":{"type":"ACTIVITY_END"}}"#.into(),
+            )));
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            let _ = tx.send(Ok(Message::Text(
+                r#"{"serverContent":{"inputTranscription":{"text":"後半。"}}}"#.into(),
+            )));
+            let _ = tx.send(Ok(Message::Text(
+                r#"{"serverContent":{"turnComplete":true}}"#.into(),
+            )));
+        });
+
+        assert_eq!(
+            act_reader.next_event().await,
+            Some(TranscriptEvent::Final("前半。後半。".to_string()))
         );
     }
 
