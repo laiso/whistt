@@ -12,7 +12,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::audio::{AudioFactory, CaptureChild};
-use crate::config::{CHUNK_BYTES, Config};
+use crate::config::Config;
 use crate::ipc::{Response, State};
 use crate::log;
 use crate::output::{Delivery, TextOutput, deliver};
@@ -121,6 +121,7 @@ struct Session {
     levels_logged: u32,
     pending: VecDeque<Vec<u8>>,
     frame: Vec<u8>,
+    transcript: String,
     /// Dropping this ends the per-session flush ticker.
     _ticker: oneshot::Sender<()>,
 }
@@ -209,7 +210,7 @@ impl Actor {
 
     fn begin(&mut self) -> Result<Session, String> {
         if self.deps.config.api_key.is_none() {
-            return Err("OPENAI_API_KEY is not set".to_string());
+            return Err(format!("{} is not set", self.deps.config.api_key_env_var()));
         }
         self.next_session += 1;
         let id = format!("s{}", self.next_session);
@@ -258,6 +259,7 @@ impl Actor {
             levels_logged: 0,
             pending: VecDeque::new(),
             frame: Vec::new(),
+            transcript: String::new(),
             _ticker: ticker_stop,
         })
     }
@@ -371,10 +373,10 @@ impl Actor {
                         session.id, session.captured_bytes
                     ));
                 }
-                if captured_pcm_bytes < CHUNK_BYTES {
-                    // OpenAI rejects `input_audio_buffer.commit` below 100 ms
-                    // (4,800 PCM16 bytes at 24 kHz mono). Matching the macOS
-                    // agent, discard brief taps quietly instead of notifying.
+                if captured_pcm_bytes < self.deps.config.chunk_bytes() {
+                    // Providers reject commits below 100 ms (4,800 PCM16 bytes at
+                    // 24 kHz or 3,200 bytes at 16 kHz). Matching the macOS agent,
+                    // discard brief taps quietly instead of notifying.
                     log::info(&format!(
                         "{id}: recording shorter than 100 ms ({captured_pcm_bytes} bytes); discarding without committing"
                     ));
@@ -446,6 +448,7 @@ impl Actor {
         let mut overflow = false;
         let mut first_audio = false;
         let mut sample_level = None;
+        let chunk_bytes = self.deps.config.chunk_bytes();
         if let Some(session) = self.session.as_mut() {
             session.captured_bytes += bytes.len();
             if !session.first_audio_logged {
@@ -457,8 +460,8 @@ impl Actor {
                 sample_level = Some((session.levels_logged, pcm16_level(&bytes)));
             }
             session.frame.extend_from_slice(&bytes);
-            while session.frame.len() >= CHUNK_BYTES {
-                let chunk: Vec<u8> = session.frame.drain(..CHUNK_BYTES).collect();
+            while session.frame.len() >= chunk_bytes {
+                let chunk: Vec<u8> = session.frame.drain(..chunk_bytes).collect();
                 session.pending.push_back(chunk);
             }
             overflow = session.unsent_bytes() > self.deps.config.max_unsent_bytes();
@@ -571,10 +574,34 @@ impl Actor {
             log::debug(&format!("{id}: ignoring a stale transcript"));
             return;
         }
-        if self.state != State::Finalizing {
-            log::debug(&format!("{id}: ignoring a transcript outside finalization"));
+        let committed = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.committed);
+        if self.state != State::Finalizing || !committed {
+            if !text.is_empty()
+                && let Some(session) = self.session.as_mut()
+            {
+                log::debug(&format!(
+                    "{id}: buffering finalized transcript segment ({} characters) until commit",
+                    text.chars().count()
+                ));
+                session.transcript.push_str(&text);
+            } else {
+                log::debug(&format!("{id}: ignoring an empty transcript before commit"));
+            }
             return;
         }
+        let text = if let Some(session) = self.session.as_mut() {
+            if session.transcript.is_empty() {
+                text
+            } else {
+                session.transcript.push_str(&text);
+                std::mem::take(&mut session.transcript)
+            }
+        } else {
+            text
+        };
         if text.trim().is_empty() {
             // A session that produced no text has nothing to insert.
             log::info(&format!(

@@ -9,13 +9,15 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use whistt::audio::PwRecordFactory;
-use whistt::config::Config;
+use whistt::config::{Config, Provider};
 use whistt::daemon;
+use whistt::gemini::GeminiTransportFactory;
 use whistt::ipc::{Request, Response, decode_line, encode_line};
 use whistt::log;
 use whistt::openai::OpenAiTransportFactory;
 use whistt::output::ProcessOutput;
 use whistt::session::ControllerDeps;
+use whistt::transport::TransportFactory;
 
 #[derive(Parser)]
 #[command(
@@ -90,29 +92,46 @@ async fn run(command: Top, config: Config) -> Result<(), String> {
 
 async fn run_daemon(config: Config) -> Result<(), String> {
     let socket_path = config.socket_path.clone();
-    let api_key = config
-        .api_key
-        .clone()
-        .ok_or("OPENAI_API_KEY is not set; Whistt reads it from the process environment")?;
+    let provider = config.provider();
+    let sample_rate = config.sample_rate();
+    let api_key = config.api_key.clone().ok_or_else(|| {
+        format!(
+            "{} is not set; Whistt reads it from the process environment",
+            config.api_key_env_var()
+        )
+    })?;
 
     let listener = daemon::bind(&config)?;
     log::info(&format!("listening on {}", socket_path.display()));
     log::info(&format!(
-        "model {}; output {:?}; capture through pw-record",
-        config.model, config.output_mode
+        "provider {}; model {}; output {:?}; capture {} Hz through pw-record",
+        provider.name(),
+        config.model,
+        config.output_mode,
+        sample_rate
     ));
 
     let output = ProcessOutput::system(config.output_mode, &config.paste_chord)?;
-
-    let deps = ControllerDeps {
-        audio: Arc::new(PwRecordFactory {
-            device: config.device.clone(),
-        }),
-        transport: Arc::new(OpenAiTransportFactory {
+    let transport: Arc<dyn TransportFactory> = match provider {
+        Provider::OpenAi => Arc::new(OpenAiTransportFactory {
             api_key,
             model: config.model.clone(),
             language: config.language.clone(),
         }),
+        Provider::Gemini => Arc::new(GeminiTransportFactory {
+            api_key,
+            model: config.model.clone(),
+            language: config.language.clone(),
+            sample_rate,
+        }),
+    };
+
+    let deps = ControllerDeps {
+        audio: Arc::new(PwRecordFactory {
+            device: config.device.clone(),
+            sample_rate,
+        }),
+        transport,
         output: Arc::new(output),
         config,
     };

@@ -134,6 +134,23 @@ fn the_daemon_refuses_to_start_without_credentials() {
     let _ = std::fs::remove_dir_all(directory);
 }
 
+#[test]
+fn the_daemon_refuses_to_start_without_gemini_credentials() {
+    let directory = temporary_directory("no-gemini-credentials");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_whistt"))
+        .arg("daemon")
+        .env("XDG_RUNTIME_DIR", &directory)
+        .env("WHISTT_MODEL", "gemini-transcribe-live-1")
+        .env_remove("GEMINI_API_KEY")
+        .output()
+        .expect("the whistt binary should run");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("GEMINI_API_KEY is not set"), "{stderr}");
+    let _ = std::fs::remove_dir_all(directory);
+}
+
 #[tokio::test]
 async fn a_second_daemon_cannot_replace_the_live_socket() {
     let daemon = Daemon::start(test_config(), "duplicate").await;
