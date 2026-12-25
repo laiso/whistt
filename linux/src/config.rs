@@ -114,7 +114,8 @@ pub fn resolve_provider_and_model(
             match model {
                 None => Ok((parsed, parsed.default_model().to_string())),
                 Some(m) => {
-                    if SUPPORTED_MODELS.contains(&m.as_str()) && Provider::from_model(&m) == parsed {
+                    if SUPPORTED_MODELS.contains(&m.as_str()) && Provider::from_model(&m) == parsed
+                    {
                         Ok((parsed, m))
                     } else {
                         Err(format!(

@@ -755,7 +755,10 @@ mod tests {
     async fn post_commit_transcription_before_turn_complete_never_arms_grace() {
         let mut turn = TurnState::default();
         assert_eq!(
-            turn.on_message(r#"{"serverContent":{"inputTranscription":{"text":""}}}"#, true),
+            turn.on_message(
+                r#"{"serverContent":{"inputTranscription":{"text":""}}}"#,
+                true
+            ),
             TurnAction::None
         );
         assert_eq!(
@@ -813,7 +816,7 @@ mod tests {
 
     #[tokio::test]
     async fn post_commit_turn_end_collects_multiple_trailing_chunks_and_activity_end_never_emits_early()
-    {
+     {
         // Subcase 1: multiple trailing chunks arrive after `turnComplete`.
         let (msg_tx, mut msg_rx) = tokio::sync::mpsc::unbounded_channel();
         let (_committed_tx, committed_rx) = watch::channel(true);
